@@ -1,0 +1,7 @@
+COLOCA AQUI LOS ARCHIVOS QUE QUIERAS USAR CON /multimedia.
+
+Formatos admitidos:
+- Imágenes: PNG, JPG, JPEG, GIF y WEBP.
+- Videos: MP4, MOV, WEBM y M4V.
+
+El comando /multimedia elige aleatoriamente un archivo de esta carpeta.
