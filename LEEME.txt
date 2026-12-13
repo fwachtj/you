@@ -1,0 +1,2 @@
+Coloca aquí las imágenes que quieras que publique el comando /foto.
+Formatos permitidos: PNG, JPG, JPEG, GIF y WEBP.
