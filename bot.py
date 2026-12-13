@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import random
+import tempfile
 from datetime import time as datetime_time, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -18,8 +20,11 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
 MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 MAX_ATTACHMENTS = 10
-MAX_FILE_BYTES = 20 * 1024 * 1024
-MAX_TOTAL_BYTES = 23 * 1024 * 1024
+# El bot acepta archivos de hasta 250 MiB, sujeto siempre al límite real de Discord.
+# Para evitar peticiones enormes y consumo excesivo de disco, la suma por comando
+# también queda limitada a 250 MiB.
+MAX_FILE_BYTES = 250 * 1024 * 1024
+MAX_TOTAL_BYTES = 250 * 1024 * 1024
 
 load_dotenv(BASE_DIR / ".env")
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -103,7 +108,9 @@ async def send_random_photo(channel_id_text: str) -> str:
     if not photos:
         raise ValueError("No hay imágenes en la carpeta fotos/.")
     channel = await get_text_channel(channel_id)
-    await channel.send(file=discord.File(random.choice(photos)))
+    photo_path = random.choice(photos)
+    ensure_local_file_size(photo_path)
+    await channel.send(file=discord.File(photo_path))
     return getattr(channel, "mention", f"canal {channel_id}")
 
 
@@ -115,8 +122,61 @@ async def send_random_media(channel_id_text: str) -> str:
     if not media:
         raise ValueError("No hay imágenes ni videos compatibles en la carpeta multimedia/.")
     channel = await get_text_channel(channel_id)
-    await channel.send(file=discord.File(random.choice(media)))
+    media_path = random.choice(media)
+    ensure_local_file_size(media_path)
+    await channel.send(file=discord.File(media_path))
     return getattr(channel, "mention", f"canal {channel_id}")
+
+
+def format_mib(size_bytes: int) -> str:
+    return f"{size_bytes / (1024 * 1024):.1f} MiB"
+
+
+def ensure_local_file_size(path: Path) -> None:
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise ValueError(
+            f"El archivo {path.name} pesa {format_mib(size)}. "
+            f"El máximo configurado por el bot es {format_mib(MAX_FILE_BYTES)}."
+        )
+
+
+def discord_upload_limit_error(exc: discord.HTTPException) -> bool:
+    return getattr(exc, "status", None) == 413 or getattr(exc, "code", None) == 40005
+
+
+def discord_upload_limit_message() -> str:
+    return (
+        "Discord rechazó el archivo por superar el límite real del canal de destino. "
+        "Aunque el bot permite hasta 250 MiB, el servidor debe tener habilitado "
+        "ese tamaño de subida. Revisa sus ventajas de archivos y vuelve a intentarlo."
+    )
+
+
+async def download_attachment_to_path(
+    session: aiohttp.ClientSession,
+    attachment: discord.Attachment,
+    destination: Path,
+) -> None:
+    """Descarga un adjunto por bloques para no cargarlo entero en memoria."""
+    downloaded = 0
+    async with session.get(attachment.url) as response:
+        response.raise_for_status()
+        with destination.open("wb") as output:
+            async for chunk in response.content.iter_chunked(1024 * 1024):
+                downloaded += len(chunk)
+                if downloaded > MAX_FILE_BYTES:
+                    raise OSError(
+                        f"La descarga de {attachment.filename} superó el máximo de "
+                        f"{format_mib(MAX_FILE_BYTES)}."
+                    )
+                output.write(chunk)
+
+    if downloaded != attachment.size:
+        raise OSError(
+            f"La descarga de {attachment.filename} quedó incompleta "
+            f"({format_mib(downloaded)} de {format_mib(attachment.size)})."
+        )
 
 
 async def send_uploaded_attachments(
@@ -152,28 +212,72 @@ async def send_uploaded_attachments(
             ephemeral=True,
         )
         return
-    if any(item.size > MAX_FILE_BYTES for item in attachments):
-        await interaction.response.send_message(
-            "❌ Cada archivo debe pesar como máximo 20 MiB.", ephemeral=True
+    oversized = [item for item in attachments if item.size > MAX_FILE_BYTES]
+    if oversized:
+        details = ", ".join(
+            f"{item.filename} ({format_mib(item.size)})" for item in oversized
         )
-        return
-    if sum(item.size for item in attachments) > MAX_TOTAL_BYTES:
         await interaction.response.send_message(
-            "❌ El total de los archivos no puede superar 23 MiB.", ephemeral=True
+            f"❌ El bot admite como máximo {format_mib(MAX_FILE_BYTES)} por archivo. "
+            f"Superan ese tamaño: {details}.",
+            ephemeral=True,
         )
         return
 
+    total_size = sum(item.size for item in attachments)
+    if total_size > MAX_TOTAL_BYTES:
+        await interaction.response.send_message(
+            "❌ La suma de los archivos de un mismo comando no puede superar "
+            f"{format_mib(MAX_TOTAL_BYTES)}.",
+            ephemeral=True,
+        )
+        return
+
+    # Discord informa el máximo de subida disponible en el contexto donde se
+    # ejecutó el comando. Si es menor que el archivo, no se puede recibir aquí.
+    source_limit = getattr(interaction, "filesize_limit", 0) or 0
+    if source_limit > 0:
+        too_large_for_source = [item for item in attachments if item.size > source_limit]
+        if too_large_for_source:
+            await interaction.response.send_message(
+                "❌ Discord solo permite subir hasta "
+                f"{format_mib(source_limit)} por archivo en este contexto. "
+                "Ejecuta el comando en un servidor/canal donde tu cuenta tenga un "
+                "límite de subida suficiente. El bot no puede saltarse ese límite.",
+                ephemeral=True,
+            )
+            return
+
     await interaction.response.defer(ephemeral=True, thinking=True)
-    files: list[discord.File] = []
     try:
         channel = await get_text_channel(channel_id)
-        for attachment in attachments:
-            files.append(await attachment.to_file(use_cached=True))
-        await channel.send(
-            content=message or None,
-            files=files,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        # Se descarga por bloques a disco temporal: así no se carga un video
+        # de 250 MiB completo en la memoria RAM del proceso.
+        with tempfile.TemporaryDirectory(prefix="discord-media-") as temp_dir:
+            files: list[discord.File] = []
+            try:
+                timeout = aiohttp.ClientTimeout(
+                    total=None,
+                    sock_connect=30,
+                    sock_read=300,
+                )
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    for index, attachment in enumerate(attachments, start=1):
+                        safe_name = Path(attachment.filename).name or f"archivo_{index}"
+                        local_path = Path(temp_dir) / f"{index}_{safe_name}"
+                        await download_attachment_to_path(session, attachment, local_path)
+                        files.append(discord.File(str(local_path), filename=safe_name))
+
+                await channel.send(
+                    content=message or None,
+                    files=files,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            finally:
+                # Cerrar antes de salir de TemporaryDirectory también permite
+                # que el ZIP funcione en Windows, además de Railway/Linux.
+                for file in files:
+                    file.close()
     except discord.Forbidden:
         await send_error(
             interaction,
@@ -184,16 +288,16 @@ async def send_uploaded_attachments(
             interaction,
             "No encuentro ese canal. Revisa el ID y que el bot esté en el servidor.",
         )
-    except (discord.HTTPException, OSError) as exc:
-        await send_error(interaction, f"No se pudieron publicar los {media_label}: {exc}")
+    except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
+        if isinstance(exc, discord.HTTPException) and discord_upload_limit_error(exc):
+            await send_error(interaction, discord_upload_limit_message())
+        else:
+            await send_error(interaction, f"No se pudieron publicar los {media_label}: {exc}")
     else:
         await interaction.followup.send(
             f"✅ Se publicaron {len(attachments)} archivo(s) ({media_label}) en <#{channel_id}>.",
             ephemeral=True,
         )
-    finally:
-        for file in files:
-            file.close()
 
 
 @bot.tree.command(name="foto", description="Publica una foto aleatoria de la carpeta fotos")
@@ -209,7 +313,10 @@ async def foto(interaction: discord.Interaction, canal_id: str) -> None:
     except discord.NotFound:
         await send_error(interaction, "No encuentro ese canal. Revisa el ID y que el bot esté en el servidor.")
     except (ValueError, discord.HTTPException) as exc:
-        await send_error(interaction, str(exc) or "No se pudo publicar la foto.")
+        if isinstance(exc, discord.HTTPException) and discord_upload_limit_error(exc):
+            await send_error(interaction, discord_upload_limit_message())
+        else:
+            await send_error(interaction, str(exc) or "No se pudo publicar la foto.")
     else:
         await interaction.followup.send(f"✅ Foto enviada a {destination}.", ephemeral=True)
 
@@ -227,7 +334,10 @@ async def multimedia(interaction: discord.Interaction, canal_id: str) -> None:
     except discord.NotFound:
         await send_error(interaction, "No encuentro ese canal. Revisa el ID y que el bot esté en el servidor.")
     except (ValueError, discord.HTTPException) as exc:
-        await send_error(interaction, str(exc) or "No se pudo publicar el archivo.")
+        if isinstance(exc, discord.HTTPException) and discord_upload_limit_error(exc):
+            await send_error(interaction, discord_upload_limit_message())
+        else:
+            await send_error(interaction, str(exc) or "No se pudo publicar el archivo.")
     else:
         await interaction.followup.send(f"✅ Archivo multimedia enviado a {destination}.", ephemeral=True)
 
@@ -274,7 +384,71 @@ async def foto_url(
         await interaction.followup.send(f"✅ Imagen enviada a <#{channel_id}>.", ephemeral=True)
 
 
-@bot.tree.command(name="enviar_foto", description="Envía de 1 a 10 imágenes adjuntas al canal indicado")
+@bot.tree.command(name="enviar_mensaje", description="Envía un mensaje de texto al canal indicado")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.describe(
+    canal_id="ID del canal donde se publicará el mensaje",
+    mensaje="Texto que enviará el bot (máximo 2000 caracteres)",
+)
+async def enviar_mensaje(
+    interaction: discord.Interaction,
+    canal_id: str,
+    mensaje: str,
+) -> None:
+    channel_id = parse_channel_id(canal_id)
+    if channel_id is None:
+        await interaction.response.send_message(
+            "❌ El ID del canal no es válido. Pega el ID de 17 a 20 dígitos.",
+            ephemeral=True,
+        )
+        return
+
+    if not mensaje.strip():
+        await interaction.response.send_message(
+            "❌ El mensaje no puede estar vacío.",
+            ephemeral=True,
+        )
+        return
+
+    if len(mensaje) > 2000:
+        await interaction.response.send_message(
+            "❌ El mensaje supera el límite de Discord de 2000 caracteres.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        channel = await get_text_channel(channel_id)
+        # Evita que @everyone, @here o menciones pegadas accidentalmente
+        # generen notificaciones a otros usuarios.
+        await channel.send(
+            content=mensaje,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.Forbidden:
+        await send_error(
+            interaction,
+            "No tengo permiso para ver el canal o enviar mensajes allí.",
+        )
+    except discord.NotFound:
+        await send_error(
+            interaction,
+            "No encuentro ese canal. Revisa el ID y que el bot esté en el servidor.",
+        )
+    except discord.HTTPException as exc:
+        await send_error(interaction, f"Discord no pudo publicar el mensaje: {exc}")
+    except ValueError as exc:
+        await send_error(interaction, str(exc))
+    else:
+        await interaction.followup.send(
+            f"✅ Mensaje enviado a <#{channel_id}>.",
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(name="enviar_foto", description="Envía de 1 a 10 imágenes (hasta 250 MiB por archivo) al canal indicado")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.describe(
@@ -316,7 +490,7 @@ async def enviar_foto(
 
 
 
-@bot.tree.command(name="enviar_multimedia", description="Envía imágenes y videos mezclados (hasta 10 archivos)")
+@bot.tree.command(name="enviar_multimedia", description="Envía hasta 10 imágenes/videos (máx. 250 MiB por archivo)")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.describe(
@@ -357,7 +531,7 @@ async def enviar_multimedia(
     )
 
 
-@bot.tree.command(name="enviar_video", description="Envía de 1 a 10 videos adjuntos al canal indicado")
+@bot.tree.command(name="enviar_video", description="Envía de 1 a 10 videos (hasta 250 MiB por archivo) al canal indicado")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.describe(
