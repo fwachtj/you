@@ -18,7 +18,13 @@ PHOTOS_DIR = BASE_DIR / "fotos"
 MEDIA_DIR = BASE_DIR / "multimedia"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".m4v"}
+TEXT_EXTENSIONS = {".txt"}
 MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+# Formatos que acepta /enviar_multimedia al subir archivos. Se mantiene aparte de
+# MEDIA_EXTENSIONS a propósito: /multimedia elige un archivo al azar de la carpeta
+# multimedia/, y si MEDIA_EXTENSIONS incluyera .txt podría publicar por error el
+# LEEME.txt que hay en esa carpeta.
+UPLOAD_MEDIA_EXTENSIONS = MEDIA_EXTENSIONS | TEXT_EXTENSIONS
 MAX_ATTACHMENTS = 10
 # El bot acepta archivos de hasta 250 MiB, sujeto siempre al límite real de Discord.
 # Para evitar peticiones enormes y consumo excesivo de disco, la suma por comando
@@ -490,21 +496,21 @@ async def enviar_foto(
 
 
 
-@bot.tree.command(name="enviar_multimedia", description="Envía hasta 10 imágenes/videos (máx. 250 MiB por archivo)")
+@bot.tree.command(name="enviar_multimedia", description="Envía hasta 10 imágenes, videos o archivos .txt (máx. 250 MiB por archivo)")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.describe(
     canal_id="ID del canal donde se publicarán los archivos",
-    archivo_1="Primera imagen o video (obligatorio)",
-    archivo_2="Imagen o video opcional",
-    archivo_3="Imagen o video opcional",
-    archivo_4="Imagen o video opcional",
-    archivo_5="Imagen o video opcional",
-    archivo_6="Imagen o video opcional",
-    archivo_7="Imagen o video opcional",
-    archivo_8="Imagen o video opcional",
-    archivo_9="Imagen o video opcional",
-    archivo_10="Imagen o video opcional",
+    archivo_1="Primer archivo: imagen, video o .txt (obligatorio)",
+    archivo_2="Imagen, video o .txt opcional",
+    archivo_3="Imagen, video o .txt opcional",
+    archivo_4="Imagen, video o .txt opcional",
+    archivo_5="Imagen, video o .txt opcional",
+    archivo_6="Imagen, video o .txt opcional",
+    archivo_7="Imagen, video o .txt opcional",
+    archivo_8="Imagen, video o .txt opcional",
+    archivo_9="Imagen, video o .txt opcional",
+    archivo_10="Imagen, video o .txt opcional",
     mensaje="Texto opcional para acompañar los archivos",
 )
 async def enviar_multimedia(
@@ -527,7 +533,7 @@ async def enviar_multimedia(
         archivo_6, archivo_7, archivo_8, archivo_9, archivo_10,
     ) if item is not None]
     await send_uploaded_attachments(
-        interaction, canal_id, attachments, MEDIA_EXTENSIONS, "imágenes/videos", mensaje
+        interaction, canal_id, attachments, UPLOAD_MEDIA_EXTENSIONS, "imágenes/videos/.txt", mensaje
     )
 
 
