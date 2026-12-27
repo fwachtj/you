@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, time as datetime_time, timedelta, timezone
@@ -736,6 +737,80 @@ async def on_member_join(member: discord.Member) -> None:
         )
     except (discord.HTTPException, ValueError) as exc:
         print(f"[invitaciones] no pude enviar el aviso: {exc}", flush=True)
+
+
+# Formato de los avisos, para volver a leerlos en /invitaciones.
+JOIN_MESSAGE = re.compile(
+    r"creada por:\*\* (<@!?\d+> \(`[^`]+`\))\n👋 \*\*Entró:\*\* (<@!?\d+> \(`[^`]+`\))\n-# Código: (\S+)"
+)
+
+
+async def join_history() -> dict[str, tuple[str, list[str]]]:
+    """Lee los avisos ya publicados: {código: (creador, [quiénes entraron])}."""
+    history: dict[str, tuple[str, list[str]]] = {}
+    channel = await get_text_channel(int(INVITES_CHANNEL_ID_RAW))
+    async for message in channel.history(limit=500):
+        match = JOIN_MESSAGE.search(message.content)
+        if match and message.author.id == bot.user.id:
+            creator, member, code = match.groups()
+            history.setdefault(code, (creator, []))[1].append(member)
+    return history
+
+
+def join_names(members: list[str]) -> str:
+    extra = f" y {len(members) - 10} más" if len(members) > 10 else ""
+    return ", ".join(members[:10]) + extra
+
+
+@bot.tree.command(name="invitaciones", description="Muestra quién creó cada invitación y quién entró con ella")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_messages=True)
+async def invitaciones(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        active = await interaction.guild.invites()
+    except discord.Forbidden:
+        await send_error(interaction, "Me falta el permiso 'Gestionar servidor' para ver las invitaciones.")
+        return
+
+    history: dict[str, tuple[str, list[str]]] = {}
+    text = ""
+    if not INVITES_CHANNEL_ID_RAW.isdigit():
+        text = "⚠️ Para registrar quién entra, configura INVITES_CHANNEL_ID.\n\n"
+    else:
+        try:
+            history = await join_history()
+        except (discord.HTTPException, ValueError):
+            text = "⚠️ No pude leer el canal de avisos (revisa 'Leer el historial de mensajes').\n\n"
+
+    blocks = []
+    for invite in sorted(active, key=lambda item: item.uses or 0, reverse=True):
+        inviter = invite.inviter
+        creator = f"{inviter.mention} (`{inviter.name}`)" if inviter else "desconocido"
+        _, members = history.pop(invite.code, ("", []))
+        joined = join_names(members) if members else ("sin registro" if invite.uses else "nadie todavía")
+        blocks.append(
+            f"📨 **Creada por:** {creator}\n👋 **Entraron:** {joined}\n"
+            f"Código `{invite.code}` · usos: {invite.uses or 0}"
+        )
+    # Invitaciones que ya no existen (p. ej. de un solo uso) pero se usaron.
+    for code, (creator, members) in history.items():
+        blocks.append(
+            f"📨 **Creada por:** {creator}\n👋 **Entraron:** {join_names(members)}\n"
+            f"Código `{code}` · ya no existe"
+        )
+
+    for index, block in enumerate(blocks):
+        # Discord limita el texto de un embed a 4096 caracteres.
+        if len(text) + len(block) > 4000:
+            text += f"… y {len(blocks) - index} invitaciones más."
+            break
+        text += block + "\n\n"
+    embed = discord.Embed(
+        title="Invitaciones del servidor",
+        description=text.strip() or "No hay invitaciones todavía.",
+    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.event
