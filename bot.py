@@ -48,9 +48,8 @@ if not GUILD_ID_RAW.isdigit():
 
 GUILD_ID = int(GUILD_ID_RAW)
 intents = discord.Intents.default()
-# Saber quién entra requiere el intent privilegiado "Server Members". Solo se
-# pide si el aviso de invitaciones está activado.
-intents.members = INVITES_CHANNEL_ID_RAW.isdigit()
+# Saber quién entra requiere el intent privilegiado "Server Members".
+intents.members = True
 
 
 class PhotoBot(discord.Client):
@@ -717,7 +716,7 @@ async def on_invite_delete(invite: discord.Invite) -> None:
 
 @bot.event
 async def on_member_join(member: discord.Member) -> None:
-    if member.guild.id != GUILD_ID or not INVITES_CHANNEL_ID_RAW.isdigit():
+    if member.guild.id != GUILD_ID:
         return
 
     footer = ""
@@ -728,19 +727,21 @@ async def on_member_join(member: discord.Member) -> None:
         if used and used[1].inviter:
             _, info = used
             creator = f"📨 **Invitación creada por:** {info.inviter.mention} (`{info.inviter.name}`)"
-            footer = f"\n-# Usos: {info.uses}"
+            footer = f"\n-# Invitados con esta invitación: {info.uses}"
         else:
             creator = "📨 **Invitación creada por:** no pude saberlo"
 
-    try:
-        channel = await get_text_channel(int(INVITES_CHANNEL_ID_RAW))
-        await channel.send(
-            f"{creator}\n👋 **Entró:** {member.mention} (`{member.name}`){footer}",
-            # Muestra los nombres sin notificar a nadie.
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-    except (discord.HTTPException, ValueError) as exc:
-        print(f"[invitaciones] no pude enviar el aviso: {exc}", flush=True)
+    channel_id = invites_channel_id()
+    if channel_id is not None:
+        try:
+            channel = await get_text_channel(channel_id)
+            await channel.send(
+                f"{creator}\n👋 **Entró:** {member.mention} (`{member.name}`){footer}",
+                # Muestra los nombres sin notificar a nadie.
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except (discord.HTTPException, ValueError) as exc:
+            print(f"[invitaciones] no pude enviar el aviso: {exc}", flush=True)
     await refresh_panel()
 
 
@@ -751,6 +752,21 @@ PANEL_TITLE = "Invitaciones del servidor"
 panel_message: discord.Message | None = None
 panel_lock = asyncio.Lock()
 panel_pending = False
+panel_channel_id: int | None = None  # Donde se usó /invitaciones.
+CHANNEL_WORDS = ("invitacion", "invitación", "invites", "invitations")
+
+
+def invites_channel_id() -> int | None:
+    """INVITES_CHANNEL_ID; si no, un canal de invitaciones; si no, el del panel."""
+    if INVITES_CHANNEL_ID_RAW.isdigit():
+        return int(INVITES_CHANNEL_ID_RAW)
+    guild = bot.get_guild(GUILD_ID)
+    for channel in guild.text_channels if guild else []:
+        permissions = channel.permissions_for(guild.me)
+        if (any(word in channel.name.lower() for word in CHANNEL_WORDS)
+                and permissions.view_channel and permissions.send_messages):
+            return channel.id
+    return panel_channel_id
 
 # Formato de los avisos, para volver a leerlos: creador, su id y quién entró.
 JOIN_MESSAGE = re.compile(
@@ -761,7 +777,10 @@ JOIN_MESSAGE = re.compile(
 async def join_history() -> dict[int, tuple[str, list[str]]]:
     """Lee los avisos publicados: {id del creador: (creador, [quiénes entraron])}."""
     history: dict[int, tuple[str, list[str]]] = {}
-    channel = await get_text_channel(int(INVITES_CHANNEL_ID_RAW))
+    channel_id = invites_channel_id()
+    if channel_id is None:
+        return history
+    channel = await get_text_channel(channel_id)
     async for message in channel.history(limit=500):
         match = JOIN_MESSAGE.search(message.content)
         if match and message.author.id == bot.user.id:
@@ -772,9 +791,12 @@ async def join_history() -> dict[int, tuple[str, list[str]]]:
     return history
 
 
-def join_names(members: list[str]) -> str:
-    extra = f" y {len(members) - 10} más" if len(members) > 10 else ""
-    return ", ".join(members[:10]) + extra
+def join_names(members: list[str], total: int) -> str:
+    if not members:
+        return "sin nombres registrados" if total else "nadie todavía"
+    shown = members[:10]
+    extra = f" y {total - len(shown)} más" if total > len(shown) else ""
+    return ", ".join(shown) + extra
 
 
 async def build_panel(guild: discord.Guild) -> discord.Embed:
@@ -788,28 +810,24 @@ async def build_panel(guild: discord.Guild) -> discord.Embed:
 
     history: dict[int, tuple[str, list[str]]] = {}
     text = ""
-    if not INVITES_CHANNEL_ID_RAW.isdigit():
-        text = "⚠️ Para registrar quién entra, configura INVITES_CHANNEL_ID.\n\n"
-    else:
-        try:
-            history = await join_history()
-        except (discord.HTTPException, ValueError):
-            text = "⚠️ No pude leer el canal de avisos (revisa 'Leer el historial de mensajes').\n\n"
+    try:
+        history = await join_history()
+    except (discord.HTTPException, ValueError):
+        text = "⚠️ No pude leer el canal de avisos (revisa 'Leer el historial de mensajes').\n\n"
     for key, (creator, _) in history.items():
         creators.setdefault(key, creator)
 
-    # Primero quienes han traído más gente.
-    order = sorted(
-        creators,
-        key=lambda key: (len(history.get(key, ("", []))[1]), uses.get(key, 0)),
-        reverse=True,
-    )
+    # Usos según Discord, o nombres registrados si la invitación ya no existe.
+    names = {key: history[key][1] if key in history else [] for key in creators}
+    totals = {key: max(uses.get(key, 0), len(names[key])) for key in creators}
+    text += f"**Total de invitados: {sum(totals.values())}**\n\n"
+    order = sorted(creators, key=totals.get, reverse=True)
     for index, key in enumerate(order):
-        if key in history:
-            joined = join_names(history[key][1])
-        else:
-            joined = "sin registro" if uses.get(key) else "nadie todavía"
-        block = f"📨 **Creada por:** {creators[key]}\n👋 **Entraron:** {joined}"
+        word = "invitado" if totals[key] == 1 else "invitados"
+        block = (
+            f"📨 **Creada por:** {creators[key]} — **{totals[key]} {word}**\n"
+            f"👋 **Entraron:** {join_names(names[key], totals[key])}"
+        )
         # Discord limita el texto de un embed a 4096 caracteres.
         if len(text) + len(block) > 4000:
             text += f"… y {len(order) - index} más."
@@ -818,7 +836,7 @@ async def build_panel(guild: discord.Guild) -> discord.Embed:
 
     embed = discord.Embed(
         title=PANEL_TITLE,
-        description=text.strip() or "No hay invitaciones todavía.",
+        description=text.strip(),
         timestamp=discord.utils.utcnow(),
     )
     embed.set_footer(text="Se actualiza solo")
@@ -846,7 +864,7 @@ async def refresh_panel() -> None:
 
 async def restore_panel() -> None:
     """Tras un reinicio, busca el panel que ya estaba publicado y lo actualiza."""
-    global panel_message
+    global panel_message, panel_channel_id
     guild = bot.get_guild(GUILD_ID)
     if guild is None:
         return
@@ -860,10 +878,11 @@ async def restore_panel() -> None:
             async for message in channel.history(limit=100):
                 if (message.author.id == bot.user.id and message.embeds
                         and message.embeds[0].title == PANEL_TITLE):
-                    panel_message = message
+                    panel_message, panel_channel_id = message, channel.id
                     break
         except discord.HTTPException:
             continue
+    print(f"[invitaciones] canal de avisos (ID): {invites_channel_id() or 'ninguno'}", flush=True)
     await refresh_panel()
 
 
@@ -871,8 +890,9 @@ async def restore_panel() -> None:
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
 async def invitaciones(interaction: discord.Interaction) -> None:
-    global panel_message
+    global panel_message, panel_channel_id
     await interaction.response.defer(ephemeral=True, thinking=True)
+    panel_channel_id = interaction.channel.id
     try:
         async with panel_lock:
             old = panel_message
@@ -891,7 +911,10 @@ async def invitaciones(interaction: discord.Interaction) -> None:
             await old.delete()
         except discord.HTTPException:
             pass
-    await interaction.followup.send("✅ Panel publicado.", ephemeral=True)
+    await interaction.followup.send(
+        f"✅ Panel publicado. Los avisos de entradas van a <#{invites_channel_id()}>.",
+        ephemeral=True,
+    )
 
 
 @bot.event
@@ -901,8 +924,7 @@ async def on_ready() -> None:
     print("Listo. Déjalo abierto para que los comandos funcionen.", flush=True)
     print("Para apagarlo, detén el proceso desde el panel de tu hosting.", flush=True)
     print("=" * 54)
-    if INVITES_CHANNEL_ID_RAW.isdigit():
-        await load_invites()
+    await load_invites()
     await restore_panel()
 
 
