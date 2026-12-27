@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import random
 import tempfile
-from datetime import time as datetime_time, timezone
+from dataclasses import dataclass
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -36,6 +38,7 @@ load_dotenv(BASE_DIR / ".env")
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 GUILD_ID_RAW = os.getenv("GUILD_ID", "").strip()
 CHANNEL_ID_RAW = os.getenv("CHANNEL_ID", "").strip()
+INVITES_CHANNEL_ID_RAW = os.getenv("INVITES_CHANNEL_ID", "").strip()
 
 if not TOKEN:
     raise SystemExit("Falta DISCORD_TOKEN. Configúralo en las variables de entorno del hosting o en el archivo .env.")
@@ -44,12 +47,26 @@ if not GUILD_ID_RAW.isdigit():
 
 GUILD_ID = int(GUILD_ID_RAW)
 intents = discord.Intents.default()
+# Saber quién entra requiere el intent privilegiado "Server Members". Solo se
+# pide si el aviso de invitaciones está activado.
+intents.members = INVITES_CHANNEL_ID_RAW.isdigit()
 
 
 class PhotoBot(discord.Client):
     def __init__(self) -> None:
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
+
+    async def connect(self, *, reconnect: bool = True) -> None:
+        try:
+            await super().connect(reconnect=reconnect)
+        except discord.PrivilegedIntentsRequired:
+            print(
+                "❌ Activa 'Server Members Intent' en el Developer Portal de Discord "
+                "(tu app > Bot > Privileged Gateway Intents).",
+                flush=True,
+            )
+            raise
 
     async def setup_hook(self) -> None:
         guild = discord.Object(id=GUILD_ID)
@@ -594,6 +611,133 @@ async def before_daily_photo() -> None:
     await bot.wait_until_ready()
 
 
+# ---------------------------------------------------------------------------
+# Aviso de invitaciones: primero quién creó la invitación y después quién entró.
+# Discord no dice qué invitación usó cada persona, así que se deduce guardando
+# los usos de cada una y viendo cuál subió cuando alguien entra.
+# ---------------------------------------------------------------------------
+@dataclass
+class InviteInfo:
+    uses: int
+    max_uses: int
+    inviter: discord.User | None
+    expires_at: datetime | None
+    deleted_at: datetime | None = None
+
+
+# {código: InviteInfo}. Es None mientras no se hayan podido leer.
+invite_cache: dict[str, InviteInfo] | None = None
+invite_lock = asyncio.Lock()
+
+
+def invite_info(invite: discord.Invite) -> InviteInfo:
+    expires_at = invite.expires_at
+    if expires_at is None and invite.max_age and invite.created_at:
+        expires_at = invite.created_at + timedelta(seconds=invite.max_age)
+    return InviteInfo(invite.uses or 0, invite.max_uses or 0, invite.inviter, expires_at)
+
+
+async def fetch_invites(guild: discord.Guild) -> dict[str, InviteInfo] | None:
+    try:
+        return {invite.code: invite_info(invite) for invite in await guild.invites()}
+    except discord.HTTPException as exc:
+        print(f"[invitaciones] no pude leerlas (¿tengo 'Gestionar servidor'?): {exc}", flush=True)
+        return None
+
+
+async def load_invites() -> None:
+    global invite_cache
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        print("[invitaciones] el bot no está en el servidor de GUILD_ID.", flush=True)
+        return
+    async with invite_lock:
+        invite_cache = await fetch_invites(guild)
+    if invite_cache is not None:
+        print(f"[invitaciones] activadas ({len(invite_cache)} leídas).", flush=True)
+
+
+def find_used_invites(
+    old: dict[str, InviteInfo], new: dict[str, InviteInfo], now: datetime
+) -> list[str]:
+    """Códigos que pudo haber usado la persona que acaba de entrar."""
+    used = [
+        code for code, info in new.items()
+        if info.uses > (old[code].uses if code in old else 0)
+    ]
+    # Una invitación con límite de usos desaparece al gastar el último.
+    used += [
+        code for code, info in old.items()
+        if code not in new
+        and info.max_uses and info.uses == info.max_uses - 1
+        and (info.expires_at is None or info.expires_at > now)
+        and (info.deleted_at is None or now - info.deleted_at < timedelta(seconds=30))
+    ]
+    return used
+
+
+async def consume_invite(guild: discord.Guild) -> tuple[str, InviteInfo] | None:
+    """Devuelve la invitación usada en esta entrada, o None si no se puede saber."""
+    global invite_cache
+    async with invite_lock:  # Las entradas se revisan de a una.
+        new = await fetch_invites(guild)
+        if new is None:
+            return None
+        old, invite_cache = invite_cache, new
+        if old is None:
+            return None
+        candidates = find_used_invites(old, new, discord.utils.utcnow())
+        if len(candidates) != 1:
+            return None
+        code = candidates[0]
+        info = new.get(code) or old[code]
+        # Se cuenta un solo uso: si otra persona entró al mismo tiempo con el
+        # mismo enlace, su aviso todavía podrá encontrarlo.
+        info.uses = (old[code].uses if code in old else 0) + 1
+        return code, info
+
+
+@bot.event
+async def on_invite_create(invite: discord.Invite) -> None:
+    if invite_cache is not None and invite.guild and invite.guild.id == GUILD_ID:
+        invite_cache[invite.code] = invite_info(invite)
+
+
+@bot.event
+async def on_invite_delete(invite: discord.Invite) -> None:
+    if invite_cache and invite.code in invite_cache:
+        # No se borra todavía: puede ser una de un solo uso recién gastada.
+        invite_cache[invite.code].deleted_at = discord.utils.utcnow()
+
+
+@bot.event
+async def on_member_join(member: discord.Member) -> None:
+    if member.guild.id != GUILD_ID or not INVITES_CHANNEL_ID_RAW.isdigit():
+        return
+
+    footer = ""
+    if member.bot:
+        creator = "📨 **Invitación creada por:** ninguna (es un bot)"
+    else:
+        used = await consume_invite(member.guild)
+        if used and used[1].inviter:
+            code, info = used
+            creator = f"📨 **Invitación creada por:** {info.inviter.mention} (`{info.inviter.name}`)"
+            footer = f"\n-# Código: {code} · Usos: {info.uses}"
+        else:
+            creator = "📨 **Invitación creada por:** no pude saberlo"
+
+    try:
+        channel = await get_text_channel(int(INVITES_CHANNEL_ID_RAW))
+        await channel.send(
+            f"{creator}\n👋 **Entró:** {member.mention} (`{member.name}`){footer}",
+            # Muestra los nombres sin notificar a nadie.
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except (discord.HTTPException, ValueError) as exc:
+        print(f"[invitaciones] no pude enviar el aviso: {exc}", flush=True)
+
+
 @bot.event
 async def on_ready() -> None:
     print("=" * 54)
@@ -601,6 +745,8 @@ async def on_ready() -> None:
     print("Listo. Déjalo abierto para que los comandos funcionen.", flush=True)
     print("Para apagarlo, detén el proceso desde el panel de tu hosting.", flush=True)
     print("=" * 54)
+    if INVITES_CHANNEL_ID_RAW.isdigit():
+        await load_invites()
 
 
 @bot.tree.error
