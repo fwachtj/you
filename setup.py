@@ -25,11 +25,13 @@ def main() -> None:
 
     guild_id = ask_id("ID del servidor de Discord: ")
     channel_id = ask_id("ID del canal para la foto diaria (Enter para desactivar): ", required=False)
+    invites_channel_id = ask_id("ID del canal para avisos de invitaciones (Enter para desactivar): ", required=False)
 
     contents = (
         f'DISCORD_TOKEN="{token.replace(chr(34), chr(92) + chr(34))}"\n'
         f"GUILD_ID={guild_id}\n"
         f"CHANNEL_ID={channel_id}\n"
+        f"INVITES_CHANNEL_ID={invites_channel_id}\n"
     )
     ENV_FILE.write_text(contents, encoding="utf-8")
     print("\n✅ Configuración guardada en .env")
